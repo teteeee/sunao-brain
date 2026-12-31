@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Sunao Brain: small, local, versioned Markdown notes. No network or dependencies."""
+import argparse, datetime, fcntl, hashlib, json, os, re, sys, tempfile
+from pathlib import Path
+from collections import defaultdict
+
+os.umask(0o077)
+root = Path.home() / ".codex" / "sunao-brain"
+root.mkdir(parents=True, exist_ok=True)
+today = datetime.date.today()
+kinds = (
+    "preferences decisions mistakes knowledge projects playbooks improvements".split()
+)
+levels = ["VERIFIED", "LIKELY", "GUESS"]
+secret = re.compile(
+    r"(?i)password|passwd|secret|private.key|api[ _-]?key|token|authorization|cookie|bearer |パスワード|暗証|秘密鍵|認証|sk-|gh[pousr]_|AKIA|https?://|[\w.+-]+@[\w.-]+|[A-Za-z0-9_+/=-]{28,}|(?:\d[ -]?){10}|[\x00-\x1f]|<!--|-->"
+)
+
+
+def check(s):
+    if not s.strip() or len(s) > 400 or secret.search(s):
+        raise ValueError("拒否: 空欄、機密らしい文字列、URL、改行または400字超")
+    return s.strip()
+
+
+def auto_scope():
+    cwd = Path.cwd().resolve()
+    for d in (cwd, *cwd.parents):
+        if (d / ".git").exists():
+            cwd = d
+            break
+    return "dir-" + hashlib.sha256(os.fsencode(cwd)).hexdigest()[:16]
+
+
+def atomic(p, s):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=p.parent, delete=False, encoding="utf8"
+    ) as f:
+        f.write(s)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, p)
+
+
+def read(p):
+    header, body = p.read_text().split("\n", 1)
+    m = json.loads(header.removeprefix("<!-- ").removesuffix(" -->"))
+    if m.get("schema", 1) not in (1, 2):
+        raise ValueError("Unsupported note schema; upgrade before reading or writing")
+    return m, body.strip()
+
+
+def notes():
+    for k in kinds:
+        for p in sorted((root / k).glob("*.md")):
+            yield p, *read(p)
+
+
+def status(m):
+    if m["archived"]:
+        return "ARCHIVED"
+    if m["expires"] <= str(today):
+        return "EXPIRED"
+    return m["level"]
+
+
+def index():
+    lines = [
+        "# Sunao Brain",
+        "",
+        "Generated inventory. Use brain recall for scoped retrieval.",
+        "",
+    ]
+    for p, m, _ in notes():
+        lines.append(
+            f"- [{m['key']}]({p.relative_to(root)}) · {m['scope']} · {status(m)} · {m['expires']}"
+        )
+    atomic(root / "INDEX.md", "\n".join(lines) + "\n")
+
+
+def history(p):
+    paths = list((root / "archive" / p.parent.name / p.stem).glob("*.md"))
+    # v1 history shared a folder for keys used in different categories.
+    legacy = root / "archive" / p.stem
+    if legacy.exists():
+        if sum((root / k / p.name).exists() for k in kinds) > 1:
+            raise ValueError("Ambiguous legacy archive; inspect manually")
+        paths.extend(legacy.glob("*.md"))
+    return sorted(paths, key=lambda x: x.name)
+
+
+def save(p, m, body):
+    raw = "<!-- " + json.dumps(m, ensure_ascii=False) + " -->\n" + body + "\n"
+    if p.exists():
+        old = p.read_text()
+        if old == raw:
+            return print("unchanged", p.stem)
+        dest = (
+            root
+            / "archive"
+            / p.parent.name
+            / p.stem
+            / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".md")
+        )
+        atomic(dest, old)
+    atomic(p, raw)
+    index()
+    print("saved", p.stem, status(m))
+
+
+def scan():
+    # Only explicitly requested, bounded local user-message search. Never writes notes.
+    base = root.parent / "sessions"
+    files = sorted(base.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    seen = set()
+    for p in files[: args.limit]:
+        with p.open(errors="replace") as f:
+            for line in f:
+                if len(line) > 64000:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                x = d.get("payload", {})
+                if d.get("type") != "response_item" or x.get("role") != "user":
+                    continue
+                for part in x.get("content", []):
+                    s = part.get("text", "").strip()
+                    if (
+                        not s
+                        or len(s) > 180
+                        or secret.search(s)
+                        or s.startswith(("<", "#", "{"))
+                    ):
+                        continue
+                    if s not in seen and any(
+                        q.casefold() in s.casefold() for q in args.terms
+                    ):
+                        print(
+                            json.dumps(
+                                [d.get("timestamp", "")[:10], s], ensure_ascii=False
+                            )
+                        )
+                        seen.add(s)
+                        if len(seen) >= 12:
+                            return
+    if not seen:
+        print("no candidates")
+
+
+def run():
+    op = args.command
+    scope = args.scope or auto_scope()
+    if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,47}", scope):
+        raise ValueError("invalid scope")
+    if op == "ruminate":
+        return scan()
+    if op == "index":
+        return index()
+    if op in ("recall", "meditate"):
+        rows = []
+        bykey = defaultdict(list)
+        for p, m, b in notes():
+            if m["scope"] not in (scope, "global"):
+                continue
+            st = status(m)
+            if op == "recall" and st not in levels[:2]:
+                continue
+            if st == "ARCHIVED":
+                continue
+            hits = sum(
+                t.casefold() in (m["key"] + " " + b).casefold() for t in args.terms
+            )
+            if args.terms and not hits:
+                continue
+            item = [p.stem, st, m["key"], b, m["source"], m["expires"]]
+            rows.append((hits, m["scope"] == scope, m["date"], item))
+            bykey[m["key"]].append(p.stem)
+        print("scope:", scope, "matches:", len(rows))
+        for *_, item in sorted(rows, reverse=True)[
+            : args.limit if op == "recall" else None
+        ]:
+            print(json.dumps(item, ensure_ascii=False))
+        if op == "meditate":
+            for key, ids in bykey.items():
+                if len(ids) > 1:
+                    print("compare", key, *ids)
+        return
+    check(args.key)
+    if not re.fullmatch(r"[\w.-]{1,64}", args.key):
+        raise ValueError("invalid key")
+    ident = hashlib.sha256((scope + ":" + args.key).encode()).hexdigest()[:16]
+    p = root / args.kind / (ident + ".md")
+    if op in ("propose", "reflect"):
+        body = check(args.body)
+        source = check(args.source)
+        if args.signal in ("one-off", "sensitive", "inferred", "temporary"):
+            return print("SKIP", args.signal)
+        if args.signal == "repeated" and args.count < 2:
+            return print("SKIP insufficient evidence")
+        norm = lambda v: "".join(v.casefold().split())
+        for other, meta, text in notes():
+            if (
+                meta["scope"] in (scope, "global")
+                and status(meta) in levels[:2]
+                and norm(text) == norm(body)
+            ):
+                return print("SKIP already stored")
+        prior = read(p) if p.exists() else None
+        if p.exists() and not args.replace:
+            raise ValueError("existing key; review before --replace")
+        days = (
+            args.days
+            if args.days is not None
+            else {"VERIFIED": 90, "LIKELY": 30, "GUESS": 7}[args.level]
+        )
+        if not 1 <= days <= 365:
+            raise ValueError("days: 1..365")
+        payload = dict(
+            schema=2,
+            scope=scope,
+            kind=args.kind,
+            key=args.key,
+            level=args.level,
+            source=source,
+            signal=args.signal,
+            days=days,
+        )
+        encoded = json.dumps(
+            [payload, body, prior], ensure_ascii=False, sort_keys=True
+        ).encode()
+        receipt = hashlib.sha256(encoded).hexdigest()[:16]
+        if op == "propose":
+            print(
+                json.dumps(
+                    dict(
+                        action="ASK",
+                        preview=receipt,
+                        body=body,
+                        previous=prior[1] if prior else None,
+                        **payload,
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+            return
+        if args.approved != receipt:
+            raise ValueError(
+                "Missing or stale preview; propose again and obtain user consent"
+            )
+        m = dict(
+            **payload,
+            date=str(today),
+            expires=str(today + datetime.timedelta(days=days)),
+            archived=False,
+        )
+        return save(p, m, body)
+    m, b = read(p)
+    if op == "history":
+        for v in history(p):
+            print(v.stem, *read(v))
+    elif op == "archive":
+        m["archived"] = True
+        save(p, m, b)
+    elif op == "restore":
+        v = next((x for x in history(p) if x.stem == args.version), None)
+        if not v:
+            raise ValueError("unknown version")
+        old, body = read(v)
+        if (
+            old["scope"] != scope
+            or old["key"] != args.key
+            or old.get("kind", args.kind) != args.kind
+        ):
+            raise ValueError("Wrong revision")
+        save(p, old, body)
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--scope", help="default: hashed repository or cwd; global or explicit project slug"
+)
+sub = parser.add_subparsers(dest="command", required=True)
+for name in [
+    "recall",
+    "meditate",
+    "ruminate",
+    "propose",
+    "reflect",
+    "archive",
+    "history",
+    "restore",
+    "index",
+]:
+    cmd = sub.add_parser(name)
+    if name in ("recall", "meditate", "ruminate"):
+        cmd.add_argument("terms", nargs="+" if name == "ruminate" else "*")
+        cmd.add_argument(
+            "--limit",
+            type=int,
+            default=30 if name == "ruminate" else 5,
+            choices=range(1, 101),
+            metavar="1..100",
+        )
+    elif name != "index":
+        cmd.add_argument("kind", choices=kinds)
+        cmd.add_argument("key")
+        if name in ("propose", "reflect"):
+            cmd.add_argument(
+                "--signal",
+                required=True,
+                choices=[
+                    "preference",
+                    "decision",
+                    "principle",
+                    "correction",
+                    "repeated",
+                    "explicit",
+                    "one-off",
+                    "sensitive",
+                    "inferred",
+                    "temporary",
+                ],
+            )
+            cmd.add_argument("--count", type=int, default=1)
+            if name == "reflect":
+                cmd.add_argument("--approved", required=True)
+            cmd.add_argument("level", choices=levels)
+            cmd.add_argument("source")
+            cmd.add_argument("body")
+            cmd.add_argument("--days", type=int)
+            cmd.add_argument("--replace", action="store_true")
+        if name == "restore":
+            cmd.add_argument("version")
+args = parser.parse_args()
+try:
+    with (root / ".lock").open("r" if (root / ".lock").exists() else "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run()
+except (OSError, ValueError, KeyError) as error:
+    sys.exit(str(error))
