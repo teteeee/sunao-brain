@@ -3,6 +3,7 @@
 import argparse, datetime, fcntl, hashlib, json, os, re, sys, tempfile
 from pathlib import Path
 from collections import defaultdict
+import router
 
 os.umask(0o077)
 root = Path.home() / ".codex" / "sunao-brain"
@@ -43,18 +44,112 @@ def atomic(p, s):
     os.replace(f.name, p)
 
 
+def metadata(header):
+    m = json.loads(header.removeprefix("<!-- ").removesuffix(" -->"))
+    if m.get("schema", 1) not in (1, 2, 3):
+        raise ValueError("Unsupported note schema; upgrade before reading or writing")
+    if m.get("schema") == 3:
+        router.tags(m["domains"])
+    return m
+
+
 def read(p):
     header, body = p.read_text().split("\n", 1)
-    m = json.loads(header.removeprefix("<!-- ").removesuffix(" -->"))
-    if m.get("schema", 1) not in (1, 2):
-        raise ValueError("Unsupported note schema; upgrade before reading or writing")
-    return m, body.strip()
+    return metadata(header), body.strip()
 
 
-def notes():
+def headers(rebuild=False):
+    # Reuse metadata only when the underlying file is unchanged.
+    path = root / ".headers-v3.json"
+    cache = {}
+    if not rebuild and path.exists():
+        try:
+            cache = json.loads(path.read_text())
+            if not isinstance(cache, dict):
+                cache = {}
+        except ValueError:
+            pass
+    fresh = {}
     for k in kinds:
         for p in sorted((root / k).glob("*.md")):
-            yield p, *read(p)
+            stat = p.stat()
+            fingerprint = [
+                stat.st_ino,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+                stat.st_size,
+            ]
+            name = str(p.relative_to(root))
+            entry = cache.get(name)
+            if isinstance(entry, dict) and entry.get("stat") == fingerprint:
+                m = entry["header"]
+            else:
+                with p.open("rb", buffering=0) as f:
+                    m = metadata(f.readline().decode("utf8").rstrip("\r\n"))
+            if rebuild:
+                fresh[name] = dict(stat=fingerprint, header=m)
+            yield p, m
+    if rebuild:
+        atomic(path, json.dumps(fresh, ensure_ascii=False))
+
+
+def search(scope, op):
+    query = args.terms + args.focus
+    terms = {router.norm(t.strip()) for t in query if t.strip()}
+    active = set(
+        router.tags(args.tag) if args.tag else router.classify(" ".join(query))
+    )
+    if args.shared and not active:
+        raise ValueError("Specify a domain with --tag")
+    rows = []
+    bykey = defaultdict(list)
+    for p, m in headers():
+        if not router.allowed(m, scope, active):
+            continue
+        st = status(m)
+        if st == "ARCHIVED" or (op == "recall" and st not in levels[:2]):
+            continue
+        current, b = read(p)
+        if current != m:
+            raise ValueError("Note changed during search; retry")
+        score = router.rank(m, b, terms, active, scope)
+        if score is None or (args.strict and terms and not score[0]):
+            continue
+        item = [
+            p.stem,
+            st,
+            m["key"],
+            b,
+            m["source"],
+            m["expires"],
+            m["scope"],
+            m.get("domains", []),
+        ]
+        rows.append((score, item))
+        bykey[m["key"]].append(p.stem)
+    print(
+        "scope:",
+        scope,
+        "domains:",
+        ",".join(sorted(active)) or "-",
+        "matches:",
+        len(rows),
+    )
+    used = 0
+    count = 0
+    for _, item in sorted(rows, reverse=True):
+        if op == "recall" and count >= args.limit:
+            break
+        line = json.dumps(item, ensure_ascii=False)
+        if op == "recall" and used + len(line) > args.budget:
+            continue
+        print(line)
+        used += len(line)
+        count += 1
+    if op == "meditate":
+        for key, ids in bykey.items():
+            if len(ids) > 1:
+                print("compare", key, *ids)
 
 
 def status(m):
@@ -72,9 +167,9 @@ def index():
         "Generated inventory. Use brain recall for scoped retrieval.",
         "",
     ]
-    for p, m, _ in notes():
+    for p, m in headers(rebuild=True):
         lines.append(
-            f"- [{m['key']}]({p.relative_to(root)}) · {m['scope']} · {status(m)} · {m['expires']}"
+            f"- [{m['key']}]({p.relative_to(root)}) · {m['scope']} · {','.join(m.get('domains',[]))} · {status(m)} · {m['expires']}"
         )
     atomic(root / "INDEX.md", "\n".join(lines) + "\n")
 
@@ -155,39 +250,16 @@ def run():
     scope = args.scope or auto_scope()
     if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,47}", scope):
         raise ValueError("invalid scope")
+    if args.shared:
+        scope = router.SHARED
+        if op in ("ruminate", "index"):
+            raise ValueError("Not a domain-scoped operation")
     if op == "ruminate":
         return scan()
     if op == "index":
         return index()
     if op in ("recall", "meditate"):
-        rows = []
-        bykey = defaultdict(list)
-        for p, m, b in notes():
-            if m["scope"] not in (scope, "global"):
-                continue
-            st = status(m)
-            if op == "recall" and st not in levels[:2]:
-                continue
-            if st == "ARCHIVED":
-                continue
-            hits = sum(
-                t.casefold() in (m["key"] + " " + b).casefold() for t in args.terms
-            )
-            if args.terms and not hits:
-                continue
-            item = [p.stem, st, m["key"], b, m["source"], m["expires"]]
-            rows.append((hits, m["scope"] == scope, m["date"], item))
-            bykey[m["key"]].append(p.stem)
-        print("scope:", scope, "matches:", len(rows))
-        for *_, item in sorted(rows, reverse=True)[
-            : args.limit if op == "recall" else None
-        ]:
-            print(json.dumps(item, ensure_ascii=False))
-        if op == "meditate":
-            for key, ids in bykey.items():
-                if len(ids) > 1:
-                    print("compare", key, *ids)
-        return
+        return search(scope, op)
     check(args.key)
     if not re.fullmatch(r"[\w.-]{1,64}", args.key):
         raise ValueError("invalid key")
@@ -201,11 +273,17 @@ def run():
         if args.signal == "repeated" and args.count < 2:
             return print("SKIP insufficient evidence")
         norm = lambda v: "".join(v.casefold().split())
-        for other, meta, text in notes():
+        domains = router.tags(args.tag)
+        if args.shared and not domains:
+            domains = router.classify(body)
+            if not domains:
+                raise ValueError("No matching domain; supply --tag")
+        for other, meta in headers():
             if (
-                meta["scope"] in (scope, "global")
+                meta["scope"] == scope
+                and meta.get("domains", []) == domains
                 and status(meta) in levels[:2]
-                and norm(text) == norm(body)
+                and norm(read(other)[1]) == norm(body)
             ):
                 return print("SKIP already stored")
         prior = read(p) if p.exists() else None
@@ -219,7 +297,8 @@ def run():
         if not 1 <= days <= 365:
             raise ValueError("days: 1..365")
         payload = dict(
-            schema=2,
+            schema=3,
+            domains=domains,
             scope=scope,
             kind=args.kind,
             key=args.key,
@@ -240,6 +319,7 @@ def run():
                         preview=receipt,
                         body=body,
                         previous=prior[1] if prior else None,
+                        previous_domains=prior[0].get("domains", []) if prior else [],
                         **payload,
                     ),
                     ensure_ascii=False,
@@ -279,7 +359,11 @@ def run():
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument(
+group = parser.add_mutually_exclusive_group()
+group.add_argument(
+    "--shared", action="store_true", help="Cross-project domain knowledge only"
+)
+group.add_argument(
     "--scope", help="default: hashed repository or cwd; global or explicit project slug"
 )
 sub = parser.add_subparsers(dest="command", required=True)
@@ -295,6 +379,31 @@ for name in [
     "index",
 ]:
     cmd = sub.add_parser(name)
+    if name in ("recall", "meditate", "propose", "reflect"):
+        cmd.add_argument(
+            "--tag",
+            action="append",
+            default=[],
+            help="Explicit domain; repeat for multiple tags",
+        )
+    if name in ("recall", "meditate"):
+        cmd.add_argument(
+            "--strict",
+            action="store_true",
+            help="Require a literal keyword hit when terms are present",
+        )
+        cmd.add_argument(
+            "--focus",
+            action="append",
+            default=[],
+            help="Transient working hint; never saved to notes",
+        )
+        cmd.add_argument(
+            "--budget",
+            type=int,
+            default=3000,
+            help="Maximum total recall result characters",
+        )
     if name in ("recall", "meditate", "ruminate"):
         cmd.add_argument("terms", nargs="+" if name == "ruminate" else "*")
         cmd.add_argument(

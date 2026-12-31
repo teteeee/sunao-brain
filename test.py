@@ -116,7 +116,7 @@ class BrainTests(unittest.TestCase):
         p = next((self.root / "preferences").glob("*.md"))
         header, body = p.read_text().split("\n", 1)
         m = json.loads(header[5:-4])
-        self.assertEqual(m.pop("schema"), 2)
+        self.assertEqual(m.pop("schema"), 3)
 
         def write():
             p.write_text("<!-- " + json.dumps(m) + " -->\n" + body)
@@ -130,6 +130,101 @@ class BrainTests(unittest.TestCase):
         m["schema"] = 999
         write()
         self.cli("recall", fail=True)
+
+    def store(self, scope, key, body, *tags):
+        spec = ["knowledge", key, "VERIFIED", "fixture", body, "--signal", "explicit"]
+        for tag in tags:
+            spec.extend(["--tag", tag])
+        preview = json.loads(self.cli(*scope, "propose", *spec))
+        self.cli(*scope, "reflect", *spec, "--approved", preview["preview"])
+        return preview
+
+    def test_routes(self):
+        shared = ["--shared"]
+        project = ["--scope", "beta"]
+        self.store(
+            ["--scope", "alpha"], "npc", "Private mesh dimensions", "3d-modeling"
+        )
+        self.store(project, "skin", "Local costume", "3d-modeling")
+        self.store(["--scope", "global"], "format", "Always include mesh statistics")
+        self.store(shared, "shading", "Check mesh normals")
+        self.store(shared, "physics", "Collision budget", "game-development")
+        self.store(shared, "stocks", "Unrelated forecast", "finance")
+        self.store(shared, "photos", "Input lighting", "image-generation")
+        out = self.cli(*project, "recall", "画像から３Ｄゲームを作る")
+        for t in ["Local costume", "Check mesh", "Collision budget", "Input lighting"]:
+            self.assertIn(t, out)
+        for t in ["Private mesh", "forecast", "statistics"]:
+            self.assertNotIn(t, out)
+        out = self.cli(*project, "recall", "Unity")
+        self.assertIn("Collision budget", out)
+        self.assertNotIn("Local costume", out)
+        self.assertNotIn("Check mesh", out)
+        out = self.cli(*project, "recall", "mesh")
+        self.assertIn("statistics", out)
+        self.assertNotIn("Private mesh", out)
+        self.assertNotIn("Collision budget", out)
+        self.assertNotIn("Check mesh", self.cli(*project, "recall"))
+        self.assertNotIn(
+            "Check mesh", self.cli(*project, "recall", "Blender", "--strict")
+        )
+        self.assertNotIn(
+            "Check mesh", self.cli(*project, "recall", "mesh", "--tag", "finance")
+        )
+
+    def test_consent_tags(self):
+        spec = [*self.args, "--tag", "rendering"]
+        receipt = json.loads(self.cli("--shared", "propose", *spec))["preview"]
+        self.cli(
+            "--shared",
+            "reflect",
+            *spec,
+            "--tag",
+            "finance",
+            "--approved",
+            receipt,
+            fail=True
+        )
+        self.cli("reflect", *spec, "--approved", receipt, fail=True)
+        self.cli("--shared", "propose", *self.args, fail=True)
+        self.cli("--shared", "propose", *self.args, "--tag", "../bad", fail=True)
+        self.cli("--shared", "reflect", *spec, "--approved", receipt)
+        self.assertIn("short summaries", self.cli("recall", "--tag", "rendering"))
+
+    def test_priorities_and_working_memory(self):
+        note = self.store(["--shared"], "combo", "Blender game asset checklist")
+        self.assertEqual(note["domains"], ["3d-modeling", "game-development"])
+        self.store(["--shared"], "uv", "Inspect seams", "3d-modeling")
+        self.assertIn(
+            "Inspect seams",
+            self.cli(
+                "recall", "--focus", "seams", "--tag", "3d-modeling", "--limit", "1"
+            ),
+        )
+        self.assertNotIn(
+            "Inspect seams",
+            self.cli("recall", "--tag", "3d-modeling", "--budget", "10"),
+        )
+        self.assertIn("checklist", self.cli("recall", "ゲーム"))
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        self.cli("recall", "--focus", "Blender")
+        self.assertEqual(
+            before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        )
+        self.assertNotIn("Inspect seams", (self.root / ".headers-v3.json").read_text())
+
+    def test_legacy_v2(self):
+        self.save(*self.args)
+        p = next((self.root / "preferences").glob("*.md"))
+        header, body = p.read_text().split("\n", 1)
+        m = json.loads(header[5:-4])
+        m["schema"] = 2
+        del m["domains"]
+        p.write_text("<!-- " + json.dumps(m) + " -->\n" + body)
+        self.assertIn("summaries", self.cli("recall", "summaries"))
+        self.assertNotIn(
+            "summaries", self.cli("--scope", "other", "recall", "summaries")
+        )
 
     def test_history(self):
         sessions = self.root.parent / "sessions"

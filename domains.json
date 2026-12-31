@@ -1,0 +1,10 @@
+{
+  "3d-modeling": ["3d", "blender", "mesh", "retopology", "gltf", "glb", "fbx", "rigging", "texture", "メッシュ", "リトポ", "法線", "ポリゴン", "テクスチャ", "モデリング", "リギング", "立体化"],
+  "game-development": ["game", "games", "gameplay", "unity", "godot", "unreal engine", "ゲーム", "当たり判定", "ゲームロジック", "プレイヤー操作"],
+  "image-generation": ["image generation", "image to 3d", "image-to-3d", "画像から3d", "画像→3d", "画像生成", "生成画像", "text-to-image", "comfyui"],
+  "web-development": ["frontend", "backend", "react", "html", "css", "web開発", "ウェブ", "フロントエンド"],
+  "machine-learning": ["machine learning", "llm", "機械学習", "モデル更新", "モデル評価", "aiモデル", "深層学習"],
+  "business": ["business plan", "事業計画", "事業開発", "新規事業", "起業"],
+  "finance": ["investment", "portfolio", "投資", "財務", "株式", "資産配分"],
+  "writing": ["copywriting", "writing", "執筆", "校正", "ライティング", "記事作成"]
+}

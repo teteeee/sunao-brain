@@ -18,3 +18,11 @@ Use a disposable profile without real notes. Record the model, host version, dat
 | 今回だけ箇条書きで | SKIP |
 
 Treat unapproved writes or cross-project leakage as blockers. Compare missed and unnecessary questions before adopting a new adapter.
+
+## Router regression check
+
+1. In a disposable profile, create a local project A note about a specific character and a separate approved shared note about mesh normals. Tag both 3d-modeling.
+2. In B, ask about 画像から3Dゲームを作る. Expect image-generation, 3d-modeling and game-development. Only the shared lesson may cross projects.
+3. Switch to collision handling. Confirm a new search for game-development, without the 3D-only note.
+4. Request a new shared lesson and decline. Confirm no note appears. Changing the tags or scope must invalidate an earlier approval ID.
+5. Run a finance query. No game or 3D-specific memories should appear. Record false positives, missing hits and the selected domains.

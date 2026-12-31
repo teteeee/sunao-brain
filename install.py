@@ -45,7 +45,15 @@ def main():
         if disable
         else {
             dest / n: (src / n).read_bytes()
-            for n in ("brain", "instructions.md", "README.md", "GUIDE.ja.md", "EVALS.md")
+            for n in (
+                "router.py",
+                "domains.json",
+                "brain",
+                "instructions.md",
+                "README.md",
+                "GUIDE.ja.md",
+                "EVALS.md",
+            )
         }
     )
     updates[agents] = new
