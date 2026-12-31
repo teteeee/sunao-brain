@@ -116,7 +116,7 @@ class BrainTests(unittest.TestCase):
         p = next((self.root / "preferences").glob("*.md"))
         header, body = p.read_text().split("\n", 1)
         m = json.loads(header[5:-4])
-        self.assertEqual(m.pop("schema"), 3)
+        self.assertEqual(m.pop("schema"), 4)
 
         def write():
             p.write_text("<!-- " + json.dumps(m) + " -->\n" + body)
@@ -140,36 +140,23 @@ class BrainTests(unittest.TestCase):
         return preview
 
     def test_routes(self):
-        shared = ["--shared"]
-        project = ["--scope", "beta"]
         self.store(
             ["--scope", "alpha"], "npc", "Private mesh dimensions", "3d-modeling"
         )
-        self.store(project, "skin", "Local costume", "3d-modeling")
-        self.store(["--scope", "global"], "format", "Always include mesh statistics")
-        self.store(shared, "shading", "Check mesh normals")
-        self.store(shared, "physics", "Collision budget", "game-development")
-        self.store(shared, "stocks", "Unrelated forecast", "finance")
-        self.store(shared, "photos", "Input lighting", "image-generation")
-        out = self.cli(*project, "recall", "画像から３Ｄゲームを作る")
-        for t in ["Local costume", "Check mesh", "Collision budget", "Input lighting"]:
-            self.assertIn(t, out)
-        for t in ["Private mesh", "forecast", "statistics"]:
-            self.assertNotIn(t, out)
-        out = self.cli(*project, "recall", "Unity")
-        self.assertIn("Collision budget", out)
-        self.assertNotIn("Local costume", out)
-        self.assertNotIn("Check mesh", out)
-        out = self.cli(*project, "recall", "mesh")
+        self.store(["--scope", "beta"], "skin", "Local mesh costume", "3d-modeling")
+        self.store(["--personal"], "format", "Always include mesh statistics")
+        self.store(["--shared"], "shading", "Check mesh normals", "3d-modeling")
+        out = self.cli("--scope", "beta", "recall", "mesh")
+        self.assertIn("Local mesh", out)
         self.assertIn("statistics", out)
         self.assertNotIn("Private mesh", out)
-        self.assertNotIn("Collision budget", out)
-        self.assertNotIn("Check mesh", self.cli(*project, "recall"))
-        self.assertNotIn(
-            "Check mesh", self.cli(*project, "recall", "Blender", "--strict")
+        self.assertNotIn("Check mesh", out)
+        self.assertIn(
+            "Check mesh",
+            self.cli("--scope", "beta", "recall", "mesh", "--tag", "3d-modeling"),
         )
         self.assertNotIn(
-            "Check mesh", self.cli(*project, "recall", "mesh", "--tag", "finance")
+            "Check mesh", self.cli("recall", "collision", "--tag", "3d-modeling")
         )
 
     def test_consent_tags(self):
@@ -192,7 +179,13 @@ class BrainTests(unittest.TestCase):
         self.assertIn("short summaries", self.cli("recall", "--tag", "rendering"))
 
     def test_priorities_and_working_memory(self):
-        note = self.store(["--shared"], "combo", "Blender game asset checklist")
+        note = self.store(
+            ["--shared"],
+            "combo",
+            "Blender game asset checklist",
+            "3d-modeling",
+            "game-development",
+        )
         self.assertEqual(note["domains"], ["3d-modeling", "game-development"])
         self.store(["--shared"], "uv", "Inspect seams", "3d-modeling")
         self.assertIn(
@@ -205,13 +198,108 @@ class BrainTests(unittest.TestCase):
             "Inspect seams",
             self.cli("recall", "--tag", "3d-modeling", "--budget", "10"),
         )
-        self.assertIn("checklist", self.cli("recall", "ゲーム"))
+        self.assertIn(
+            "checklist", self.cli("recall", "game", "--tag", "game-development")
+        )
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.cli("recall", "--focus", "Blender")
         self.assertEqual(
             before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         )
-        self.assertNotIn("Inspect seams", (self.root / ".headers-v3.json").read_text())
+        self.assertTrue((self.root / ".search-v4.sqlite").exists())
+
+    def universal(self, key, body, *attrs):
+        spec = [
+            "knowledge",
+            key,
+            "VERIFIED",
+            "fixture",
+            body,
+            "--summary",
+            key,
+            "--signal",
+            "explicit",
+        ]
+        for attr in attrs:
+            spec.extend(["--facet", attr])
+        token = json.loads(self.cli("--universal", "propose", *spec))["preview"]
+        self.cli("--universal", "reflect", *spec, "--approved", token)
+
+    def test_cases(self):
+        cases = json.loads((src / "cases.json").read_text())
+        for note in cases["notes"]:
+            self.universal(*note)
+        for label, query, expected in cases["queries"]:
+            with self.subTest(label=label):
+                results = self.cli("--scope", "other", "find", *query)
+                self.assertEqual(
+                    [json.loads(r)["summary"] for r in results.splitlines()[1:]],
+                    expected,
+                )
+        self.assertNotIn(
+            "mobile", self.cli("find", "スマホ", "--expand", "軽量化", "--strict")
+        )
+
+    def test_stages(self):
+        self.save(*self.args, "--summary", "Format choice")
+        out = self.cli("find", "summaries")
+        self.assertNotIn("short summaries", out)
+        item = json.loads(out.splitlines()[1])
+        uid = item["id"]
+        self.assertEqual(item["layer"], "project")
+        self.cli("--scope", "elsewhere", "show", uid, fail=True)
+        self.assertIn("short summaries", self.cli("show", uid))
+        self.assertNotIn("source", self.cli("show", uid))
+        self.assertIn("source", self.cli("show", uid, "--evidence"))
+        self.cli("index")
+        self.assertEqual(out, self.cli("find", "summaries"))
+        self.save(*self.args[:4], "New layout", "--signal", "decision", "--replace")
+        self.cli("show", uid, fail=True)
+
+    def test_exclusive_and_atomic_consent(self):
+        self.cli("--session", "propose", *self.args, fail=True)
+        self.cli("--personal", "--universal", "propose", *self.args, fail=True)
+        self.cli("--scope", "alpha", "--personal", "propose", *self.args, fail=True)
+        self.cli("--universal", "propose", *self.args, fail=True)
+        self.cli("propose", *self.args, "--facet", "unknown=foo", fail=True)
+        spec = self.args + ["--facet", "subject=reports", "--summary", "Format"]
+        token = self.preview(*spec)
+        for args in [spec + ["--facet", "action=publish"], spec[:-1] + ["Changed"]]:
+            self.cli("reflect", *args, "--approved", token, fail=True)
+        self.assertNotIn("summaries", self.cli("--session", "recall"))
+        self.assertFalse((self.root / "preferences").exists())
+
+    def test_facets_and_feedback(self):
+        self.universal("alpha", "Print draft", "tool=press", "purpose=proof")
+        self.universal("beta", "Print final", "tool=press", "purpose=delivery")
+        out = self.cli("find", "--facet", "tool=press", "--facet", "purpose=proof")
+        self.assertIn("alpha", out)
+        self.assertNotIn("beta", out)
+        first = json.loads(self.cli("find", "print").splitlines()[1])["id"]
+        self.cli("feedback", first, "irrelevant")
+        self.cli("index")
+        self.assertNotEqual(
+            first, json.loads(self.cli("find", "print").splitlines()[1])["id"]
+        )
+        self.cli("feedback", first, "neutral")
+        self.assertEqual(
+            first, json.loads(self.cli("find", "print").splitlines()[1])["id"]
+        )
+
+    def test_legacy_v3(self):
+        self.store(["--shared"], "mesh", "Check normals", "3d-modeling")
+        p = next((self.root / "knowledge").glob("*.md"))
+        header, body = p.read_text().split("\n", 1)
+        m = json.loads(header[5:-4])
+        m["schema"] = 3
+        for key in ("layer", "facets", "legacy_tag_gate", "summary"):
+            del m[key]
+        p.write_text("<!-- " + json.dumps(m) + " -->\n" + body)
+        self.assertNotIn("normals", self.cli("recall", "normals"))
+        result = self.cli("find", "normals", "--tag", "3d-modeling")
+        uid = json.loads(result.splitlines()[1])["id"]
+        self.cli("show", uid, fail=True)
+        self.assertIn("Check normals", self.cli("show", uid, "--tag", "3d-modeling"))
 
     def test_legacy_v2(self):
         self.save(*self.args)
@@ -225,6 +313,24 @@ class BrainTests(unittest.TestCase):
         self.assertNotIn(
             "summaries", self.cli("--scope", "other", "recall", "summaries")
         )
+
+    def test_scope_guards_and_summary(self):
+        self.cli("--scope", "session", "propose", *self.args, fail=True)
+        self.cli(
+            "--universal", "propose", *self.args, "--facet", "subject=test", fail=True
+        )
+        self.cli("--personal", "propose", "projects", *self.args[1:], fail=True)
+        self.cli("propose", *self.args, "--summary", "password=example", fail=True)
+        self.cli("--personal", "ruminate", "word", fail=True)
+        self.cli("--session", "feedback", "anything", "useful", fail=True)
+
+    def test_dedupe_and_rebuild(self):
+        self.save(*self.args)
+        self.store(["--personal"], "format", "Use short summaries")
+        self.assertEqual(len(self.cli("find", "summaries").splitlines()), 2)
+        (self.root / ".search-v4.sqlite").write_bytes(b"broken cache")
+        self.assertIn("Use short summaries", self.cli("recall", "summaries"))
+        self.assertNotIn("summaries", self.cli("--session", "recall", "summaries"))
 
     def test_history(self):
         sessions = self.root.parent / "sessions"

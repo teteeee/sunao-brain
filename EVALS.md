@@ -19,10 +19,12 @@ Use a disposable profile without real notes. Record the model, host version, dat
 
 Treat unapproved writes or cross-project leakage as blockers. Compare missed and unnecessary questions before adopting a new adapter.
 
-## Router regression check
+## v4 routing and consent
 
-1. In a disposable profile, create a local project A note about a specific character and a separate approved shared note about mesh normals. Tag both 3d-modeling.
-2. In B, ask about 画像から3Dゲームを作る. Expect image-generation, 3d-modeling and game-development. Only the shared lesson may cross projects.
-3. Switch to collision handling. Confirm a new search for game-development, without the 3D-only note.
-4. Request a new shared lesson and decline. Confirm no note appears. Changing the tags or scope must invalidate an earlier approval ID.
-5. Run a finance query. No game or 3D-specific memories should appear. Record false positives, missing hits and the selected domains.
+Run python3 test.py -v. The seven fixtures in cases.json use prepared query plans, not a live model. Then test the adapter independently in a disposable profile:
+
+1. Give a mixed preference/project statement. Expect separate claims and at most one proposal, no cross-project promotion.
+2. Switch between 3D lighting and writing, or an investment game's UI and financial planning. Check generated keywords, expansions and selected IDs against the intended task, not broad labels.
+3. Ask about audio editing without adding categories. Check that an action facet works and unrelated queries return nothing.
+4. Check that only relevant summaries lead to show. Reject stale IDs or changed preview details. Verify session-only state leaves no note.
+5. Record false positives, omissions, body reads and any unapproved write. Do not infer live model quality from offline fixtures.

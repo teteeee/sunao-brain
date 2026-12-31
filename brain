@@ -3,7 +3,7 @@
 import argparse, datetime, fcntl, hashlib, json, os, re, sys, tempfile
 from pathlib import Path
 from collections import defaultdict
-import router
+import router, retrieval, sqlite3
 
 os.umask(0o077)
 root = Path.home() / ".codex" / "sunao-brain"
@@ -46,9 +46,13 @@ def atomic(p, s):
 
 def metadata(header):
     m = json.loads(header.removeprefix("<!-- ").removesuffix(" -->"))
-    if m.get("schema", 1) not in (1, 2, 3):
+    if m.get("schema", 1) not in (1, 2, 3, 4):
         raise ValueError("Unsupported note schema; upgrade before reading or writing")
-    if m.get("schema") == 3:
+    if m.get("schema") == 4:
+        if m["layer"] != router.layer(m["scope"]):
+            raise ValueError("Inconsistent scope and layer")
+        router.facets([f"{k}={v}" for k, values in m["facets"].items() for v in values])
+    if m.get("schema") in (3, 4):
         router.tags(m["domains"])
     return m
 
@@ -58,92 +62,112 @@ def read(p):
     return metadata(header), body.strip()
 
 
-def headers(rebuild=False):
-    # Reuse metadata only when the underlying file is unchanged.
-    path = root / ".headers-v3.json"
-    cache = {}
-    if not rebuild and path.exists():
-        try:
-            cache = json.loads(path.read_text())
-            if not isinstance(cache, dict):
-                cache = {}
-        except ValueError:
-            pass
-    fresh = {}
-    for k in kinds:
-        for p in sorted((root / k).glob("*.md")):
-            stat = p.stat()
-            fingerprint = [
-                stat.st_ino,
-                stat.st_mtime_ns,
-                stat.st_ctime_ns,
-                stat.st_size,
-            ]
-            name = str(p.relative_to(root))
-            entry = cache.get(name)
-            if isinstance(entry, dict) and entry.get("stat") == fingerprint:
-                m = entry["header"]
-            else:
-                with p.open("rb", buffering=0) as f:
-                    m = metadata(f.readline().decode("utf8").rstrip("\r\n"))
-            if rebuild:
-                fresh[name] = dict(stat=fingerprint, header=m)
-            yield p, m
-    if rebuild:
-        atomic(path, json.dumps(fresh, ensure_ascii=False))
+def headers():
+    for name in retrieval.manifest(root, kinds):
+        path = root / name
+        with path.open("rb") as f:
+            yield path, metadata(f.readline().decode("utf8").rstrip("\r\n"))
 
 
 def search(scope, op):
-    query = args.terms + args.focus
-    terms = {router.norm(t.strip()) for t in query if t.strip()}
-    active = set(
-        router.tags(args.tag) if args.tag else router.classify(" ".join(query))
-    )
-    if args.shared and not active:
-        raise ValueError("Specify a domain with --tag")
+    if args.session:
+        print("session only: use current conversation; no stored notes")
+        return
+    terms = {router.norm(t) for t in args.terms + args.focus if t.strip()}
+    expanded = {router.norm(t) for t in args.expand if t.strip()} - terms
+    if len(terms) + len(expanded) > 48:
+        raise ValueError("Up to 48 distinct query terms")
+    filters = router.facets(args.facet)
+    tags = set(router.tags(args.tag))
+    if op == "find" and not (terms or expanded or tags or filters):
+        raise ValueError("Use query terms or facet filters")
+    db = retrieval.connect(root, kinds, read)
+    votes_path = root / ".feedback-v4.json"
+    votes = json.loads(votes_path.read_text()) if votes_path.exists() else {}
+    if op in ("show", "feedback"):
+        row = db.execute(
+            "SELECT path,scope,meta FROM notes WHERE id=?", (args.id,)
+        ).fetchone()
+        if not row or row["scope"] not in router.visible(scope):
+            raise ValueError("No accessible current note")
+        m, b = read(root / row["path"])
+        if m != json.loads(row["meta"]) or status(m) not in levels[:2]:
+            raise ValueError("Note changed or inactive")
+        if (
+            m["scope"] == router.UNIVERSAL
+            and (m.get("schema", 1) < 4 or m.get("legacy_tag_gate"))
+            and not tags.intersection(m.get("domains", []))
+        ):
+            raise ValueError("Legacy shared note requires its approved tag")
+        if op == "feedback":
+            votes[args.id] = args.rating
+            atomic(votes_path, json.dumps(votes))
+            return print("rated", args.rating)
+        result = {
+            "body": b,
+            "level": m["level"],
+            "expires": m["expires"],
+            "layer": router.layer(m["scope"]),
+        }
+        if args.evidence:
+            result.update(
+                source=m["source"],
+                date=m["date"],
+                key=m["key"],
+                facets=m.get("facets", {}),
+            )
+        return print(json.dumps(result, ensure_ascii=False))
+
     rows = []
     bykey = defaultdict(list)
-    for p, m in headers():
-        if not router.allowed(m, scope, active):
-            continue
+    for row, m in retrieval.candidates(
+        db, scope, terms, expanded, filters, tags, args.strict, op == "meditate"
+    ):
         st = status(m)
-        if st == "ARCHIVED" or (op == "recall" and st not in levels[:2]):
+        if st == "ARCHIVED" or (op != "meditate" and st not in levels[:2]):
             continue
-        current, b = read(p)
-        if current != m:
-            raise ValueError("Note changed during search; retry")
-        score = router.rank(m, b, terms, active, scope)
-        if score is None or (args.strict and terms and not score[0]):
-            continue
-        item = [
-            p.stem,
-            st,
-            m["key"],
-            b,
-            m["source"],
-            m["expires"],
-            m["scope"],
-            m.get("domains", []),
-        ]
-        rows.append((score, item))
-        bykey[m["key"]].append(p.stem)
-    print(
-        "scope:",
-        scope,
-        "domains:",
-        ",".join(sorted(active)) or "-",
-        "matches:",
-        len(rows),
-    )
-    used = 0
-    count = 0
-    for _, item in sorted(rows, reverse=True):
-        if op == "recall" and count >= args.limit:
+        vote = {"useful": 1, "irrelevant": -1}.get(votes.get(row["id"]), 0)
+        priority = router.score(
+            m, row["hits"], row["expanded"], row["attrs"], m["scope"] == scope, vote
+        )
+        rows.append((priority, row["id"], row, m))
+        bykey[m["key"]].append(row["id"])
+    print("scope:", scope, "matches:", len(rows))
+    used = count = 0
+    seen = set()
+    for _, uid, row, m in sorted(rows, reverse=True):
+        if op != "meditate" and count >= args.limit:
             break
+        if op != "meditate" and row["digest"] in seen:
+            continue
+        if op == "find":
+            item = dict(
+                id=uid,
+                layer=router.layer(m["scope"]),
+                level=status(m),
+                summary=row["summary"],
+                facets=m.get("facets", {}),
+            )
+        else:
+            current, b = read(root / row["path"])
+            if current != m:
+                raise ValueError("Note changed; retry")
+            item = [
+                uid,
+                status(m),
+                m["key"],
+                b,
+                m["source"],
+                m["expires"],
+                m["scope"],
+                m.get("domains", []),
+                m.get("facets", {}),
+            ]
         line = json.dumps(item, ensure_ascii=False)
-        if op == "recall" and used + len(line) > args.budget:
+        if op != "meditate" and used + len(line) > args.budget:
             continue
         print(line)
+        seen.add(row["digest"])
         used += len(line)
         count += 1
     if op == "meditate":
@@ -164,12 +188,13 @@ def index():
     lines = [
         "# Sunao Brain",
         "",
-        "Generated inventory. Use brain recall for scoped retrieval.",
+        "Generated inventory. Use brain find for scoped retrieval.",
         "",
     ]
-    for p, m in headers(rebuild=True):
+    retrieval.rebuild(root, retrieval.manifest(root, kinds), read)
+    for p, m in headers():
         lines.append(
-            f"- [{m['key']}]({p.relative_to(root)}) · {m['scope']} · {','.join(m.get('domains',[]))} · {status(m)} · {m['expires']}"
+            f"- [{m['key']}]({p.relative_to(root)}) · {m['scope']} · {router.layer(m['scope'])} · {','.join(m.get('domains',[]))} · {status(m)} · {m['expires']}"
         )
     atomic(root / "INDEX.md", "\n".join(lines) + "\n")
 
@@ -250,15 +275,26 @@ def run():
     scope = args.scope or auto_scope()
     if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,47}", scope):
         raise ValueError("invalid scope")
-    if args.shared:
-        scope = router.SHARED
+    if args.scope in ("session", "personal", "universal") and op in (
+        "propose",
+        "reflect",
+    ):
+        raise ValueError("Reserved scope; use --session, --personal or --universal")
+    if args.session and op not in ("find", "recall"):
+        raise ValueError("Session context is never persisted")
+    if args.personal:
+        scope = router.PERSONAL
+    if (args.personal or args.scope) and op in ("index", "ruminate"):
+        raise ValueError("This operation is not scope-specific")
+    if args.shared or args.universal:
+        scope = router.UNIVERSAL
         if op in ("ruminate", "index"):
             raise ValueError("Not a domain-scoped operation")
     if op == "ruminate":
         return scan()
     if op == "index":
         return index()
-    if op in ("recall", "meditate"):
+    if op in ("find", "recall", "meditate", "show", "feedback"):
         return search(scope, op)
     check(args.key)
     if not re.fullmatch(r"[\w.-]{1,64}", args.key):
@@ -266,6 +302,10 @@ def run():
     ident = hashlib.sha256((scope + ":" + args.key).encode()).hexdigest()[:16]
     p = root / args.kind / (ident + ".md")
     if op in ("propose", "reflect"):
+        if args.kind == "projects" and router.layer(scope) != "project":
+            raise ValueError("Project specifications require a project scope")
+        if args.kind == "preferences" and scope == router.UNIVERSAL and not args.shared:
+            raise ValueError("Use personal or project scope for preferences")
         body = check(args.body)
         source = check(args.source)
         if args.signal in ("one-off", "sensitive", "inferred", "temporary"):
@@ -274,19 +314,27 @@ def run():
             return print("SKIP insufficient evidence")
         norm = lambda v: "".join(v.casefold().split())
         domains = router.tags(args.tag)
+        facets = router.facets([check(v) for v in args.facet])
+        summary = check(args.summary or args.key)
+        if len(summary) > 96:
+            raise ValueError("Summary exceeds 96 characters")
         if args.shared and not domains:
-            domains = router.classify(body)
-            if not domains:
-                raise ValueError("No matching domain; supply --tag")
+            raise ValueError(
+                "Legacy --shared needs explicit --tag; use --universal for new notes"
+            )
+        if args.universal and not facets:
+            raise ValueError("Provide at least one facet for universal knowledge")
         for other, meta in headers():
             if (
                 meta["scope"] == scope
-                and meta.get("domains", []) == domains
+                and (not args.replace or other != p)
                 and status(meta) in levels[:2]
                 and norm(read(other)[1]) == norm(body)
             ):
                 return print("SKIP already stored")
         prior = read(p) if p.exists() else None
+        if prior and prior[0]["scope"] != scope:
+            raise ValueError("Different stored scope")
         if p.exists() and not args.replace:
             raise ValueError("existing key; review before --replace")
         days = (
@@ -297,7 +345,11 @@ def run():
         if not 1 <= days <= 365:
             raise ValueError("days: 1..365")
         payload = dict(
-            schema=3,
+            schema=4,
+            layer=router.layer(scope),
+            facets=facets,
+            summary=summary,
+            legacy_tag_gate=args.shared,
             domains=domains,
             scope=scope,
             kind=args.kind,
@@ -319,6 +371,8 @@ def run():
                         preview=receipt,
                         body=body,
                         previous=prior[1] if prior else None,
+                        previous_facets=prior[0].get("facets", {}) if prior else {},
+                        previous_summary=prior[0].get("summary") if prior else None,
                         previous_domains=prior[0].get("domains", []) if prior else [],
                         **payload,
                     ),
@@ -360,6 +414,8 @@ def run():
 
 parser = argparse.ArgumentParser()
 group = parser.add_mutually_exclusive_group()
+for name in ("personal", "universal", "session"):
+    group.add_argument("--" + name, action="store_true")
 group.add_argument(
     "--shared", action="store_true", help="Cross-project domain knowledge only"
 )
@@ -368,6 +424,9 @@ group.add_argument(
 )
 sub = parser.add_subparsers(dest="command", required=True)
 for name in [
+    "find",
+    "show",
+    "feedback",
     "recall",
     "meditate",
     "ruminate",
@@ -379,14 +438,32 @@ for name in [
     "index",
 ]:
     cmd = sub.add_parser(name)
-    if name in ("recall", "meditate", "propose", "reflect"):
+    if name in ("find", "recall", "meditate", "propose", "reflect", "show", "feedback"):
+        if name not in ("show", "feedback"):
+            cmd.add_argument("--facet", action="append", default=[], help="AXIS=value")
+        else:
+            cmd.set_defaults(facet=[])
         cmd.add_argument(
             "--tag",
             action="append",
             default=[],
             help="Explicit domain; repeat for multiple tags",
         )
-    if name in ("recall", "meditate"):
+    if name in ("show", "feedback"):
+        cmd.add_argument("id")
+        cmd.set_defaults(terms=[], focus=[], expand=[])
+        if name == "show":
+            cmd.add_argument("--evidence", action="store_true")
+        else:
+            cmd.add_argument("rating", choices=["useful", "irrelevant", "neutral"])
+        continue
+    if name in ("find", "recall", "meditate"):
+        cmd.add_argument(
+            "--expand",
+            action="append",
+            default=[],
+            help="Model-supplied synonym or related phrase",
+        )
         cmd.add_argument(
             "--strict",
             action="store_true",
@@ -404,7 +481,7 @@ for name in [
             default=3000,
             help="Maximum total recall result characters",
         )
-    if name in ("recall", "meditate", "ruminate"):
+    if name in ("find", "recall", "meditate", "ruminate"):
         cmd.add_argument("terms", nargs="+" if name == "ruminate" else "*")
         cmd.add_argument(
             "--limit",
@@ -433,6 +510,7 @@ for name in [
                     "temporary",
                 ],
             )
+            cmd.add_argument("--summary")
             cmd.add_argument("--count", type=int, default=1)
             if name == "reflect":
                 cmd.add_argument("--approved", required=True)
@@ -448,5 +526,5 @@ try:
     with (root / ".lock").open("r" if (root / ".lock").exists() else "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run()
-except (OSError, ValueError, KeyError) as error:
+except (OSError, ValueError, KeyError, sqlite3.Error) as error:
     sys.exit(str(error))

@@ -1,0 +1,21 @@
+{
+  "notes": [
+    ["writing","記事のライティングでは段落を短くする","subject=記事"],
+    ["lights","3D空間の光源は影を見て調整する","subject=照明","action=ライティング調整"],
+    ["equity","投資の配分はリスク許容度を確認する","subject=資産配分"],
+    ["hud","ゲームの操作パネルに残高を表示する","subject=UI","purpose=投資ゲーム"],
+    ["normals","メッシュの法線を出力前に確認する","subject=3Dモデル","tool=Blender"],
+    ["collision","衝突時に貫通する場合は判定間隔を調べる","subject=当たり判定"],
+    ["sound","カットの境目に短いフェードを入れる","action=音声編集"],
+    ["mobile","描画負荷を減らすためにメッシュを簡略化する","constraint=モバイル","purpose=軽量化"]
+  ],
+  "queries": [
+    ["3Dのライティング",["3Dのライティング","--expand","光源"],["lights"]],
+    ["投資ゲームのUI",["投資ゲームのUI","--facet","subject=UI","--expand","操作パネル"],["hud"]],
+    ["3Dゲームの当たり判定",["当たり判定"],["collision"]],
+    ["音声編集",["音声編集"],["sound"]],
+    ["照明",["照明"],["lights"]],
+    ["スマホで滑らかに",["スマホ","--expand","描画負荷","--facet","constraint=モバイル"],["mobile"]],
+    ["unrelated",["栽培方法"],[]]
+  ]
+}

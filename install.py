@@ -47,7 +47,7 @@ def main():
             dest / n: (src / n).read_bytes()
             for n in (
                 "router.py",
-                "domains.json",
+                "retrieval.py",
                 "brain",
                 "instructions.md",
                 "README.md",

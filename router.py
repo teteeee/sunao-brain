@@ -1,15 +1,19 @@
-"""Pure local routing. Replace classify/rank independently of the note format."""
+"""Open facets and scope policy; no domain dictionary or model dependencies."""
 
-import json
 import re
 import unicodedata
-from pathlib import Path
 
-SHARED = "@domain"
+PERSONAL = "global"  # keep old paths stable
+UNIVERSAL = "@domain"
+AXES = ("subject", "action", "tool", "purpose", "constraint", "type")
 
 
 def norm(text):
-    return unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def layer(scope):
+    return {PERSONAL: "personal", UNIVERSAL: "universal"}.get(scope, "project")
 
 
 def tags(values):
@@ -17,41 +21,46 @@ def tags(values):
     if len(values) > 12 or any(
         not re.fullmatch("[a-z0-9][a-z0-9-]{0,47}", v) for v in values
     ):
-        raise ValueError("Use up to 12 lowercase domain slugs")
+        raise ValueError("Use up to 12 lowercase tag slugs")
     return values
 
 
-def classify(text):
-    text = norm(text)
-    rules = json.loads(
-        Path(__file__).with_name("domains.json").read_text(encoding="utf8")
-    )
-
-    def match(term):
-        term = norm(term)
-        if term.isascii():
-            return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text)
-        return term in text
-
-    return tags(k for k, words in rules.items() if any(match(w) for w in [k, *words]))
+def facets(values):
+    out = {}
+    for field in values:
+        key, _, value = field.partition("=")
+        value = norm(value)
+        if key not in AXES or not 1 <= len(value) <= 64:
+            raise ValueError("Expected AXIS=value; axes: " + ", ".join(AXES))
+        out.setdefault(key, set()).add(value)
+    if sum(map(len, out.values())) > 24:
+        raise ValueError("At most 24 facet values")
+    return {k: sorted(v) for k, v in sorted(out.items())}
 
 
-def allowed(meta, scope, active):
-    if meta["scope"] == SHARED:
-        return bool(active.intersection(meta.get("domains", [])))
-    if scope == SHARED or meta["scope"] not in (scope, "global"):
+def visible(scope):
+    if scope in (PERSONAL, UNIVERSAL):
+        return (scope,)
+    return (scope, PERSONAL, UNIVERSAL)
+
+
+def compatible(m, filters, requested):
+    if requested and not requested.intersection(m.get("domains", [])):
         return False
-    return (
-        not active
-        or not meta.get("domains")
-        or bool(active.intersection(meta["domains"]))
+    return all(
+        set(values).intersection(m.get("facets", {}).get(k, []))
+        for k, values in filters.items()
     )
 
 
-def rank(m, body, terms, active, scope):
-    text = norm(m["key"] + " " + body)
-    hits = sum(t in text for t in terms)
-    overlap = len(active.intersection(m.get("domains", [])))
-    if (terms or active) and not (hits or overlap):
-        return None
-    return (hits, overlap, m["scope"] == scope, m["level"] == "VERIFIED", m["date"])
+def score(meta, hits, expanded, facet_hits, local, feedback):
+    # Feedback breaks ties; it cannot qualify unrelated or expired notes.
+    return (
+        hits,
+        facet_hits,
+        expanded,
+        local,
+        meta["level"] == "VERIFIED",
+        feedback,
+        meta["date"],
+    )
